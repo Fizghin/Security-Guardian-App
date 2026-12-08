@@ -14,8 +14,10 @@ from dataclasses import dataclass, field
 
 from models.domain import Detection
 
-STRONG_MARGIN = 0.12  # score this far above the threshold counts double
-MAX_AGE = 2.5         # seconds a track survives without being detected
+STRONG_MARGIN = 0.18  # score this far above the threshold counts double
+STRONG_FLOOR = 0.62   # minimum score to allow instant single-frame identification
+MAX_AGE = 2.5         # seconds a track survives without being detected (must exceed identify_seconds)
+MAX_VOTES = 6.0       # cap accumulated votes so a swapped person cannot stay stuck as an insider
 
 
 @dataclass
@@ -33,7 +35,8 @@ class Track:
     first_seen: float
     last_seen: float
     votes: dict[str, float] = field(default_factory=dict)
-    unknown_votes: int = 0
+    unknown_votes: float = 0.0
+    consecutive_unknown: int = 0
     identity: str | None = None
     best_score: float = 0.0
     face_seen_at: float = 0.0
@@ -53,7 +56,7 @@ def _near(a: list[float], b: list[float]) -> bool:
         return False
     dx = (a[0] + a[2] - b[0] - b[2]) / 2
     dy = (a[1] + a[3] - b[1] - b[3]) / 2
-    return (dx * dx + dy * dy) ** 0.5 < 0.6 * max(aw, bw)
+    return (dx * dx + dy * dy) ** 0.5 < 0.45 * max(aw, bw)
 
 
 class Tracker:
@@ -102,20 +105,29 @@ class Tracker:
             if ev.face_visible:
                 track.face_seen_at = now
             if ev.name:
-                weight = 2.0 if ev.score >= threshold + STRONG_MARGIN else 1.0
-                if not ev.quality_ok:
-                    weight = 0.5  # a match on a poor-quality face is weak evidence
-                track.votes[ev.name] = track.votes.get(ev.name, 0.0) + weight
+                if ev.quality_ok:
+                    weight = 2.0 if ev.score >= max(threshold + STRONG_MARGIN, STRONG_FLOOR) else 1.0
+                    track.consecutive_unknown = 0
+                    track.unknown_votes *= 0.7
+                else:
+                    weight = 0.5
+                track.votes[ev.name] = min(MAX_VOTES, track.votes.get(ev.name, 0.0) + weight)
                 track.best_score = max(track.best_score, ev.score)
             elif ev.quality_ok:
-                track.unknown_votes += 1
+                track.unknown_votes = min(MAX_VOTES, track.unknown_votes + 1.0)
+                track.consecutive_unknown += 1
+                for k in list(track.votes):
+                    track.votes[k] *= 0.65
 
             if track.votes:
                 name, votes = max(track.votes.items(), key=lambda kv: kv[1])
-                if votes >= 2 and votes > track.unknown_votes:
+                required_margin = votes > track.unknown_votes if track.unknown_votes < 0.5 else votes >= track.unknown_votes * 1.5 + 1.0
+                if votes >= 2.0 and required_margin:
                     track.identity = name
-                elif track.identity and track.unknown_votes >= track.votes.get(track.identity, 0) + 3:
-                    track.identity = None  # a clear look showed someone else
+                elif track.identity and (track.consecutive_unknown >= 2 or track.unknown_votes >= track.votes.get(track.identity, 0.0)):
+                    track.identity = None  # clear looks showed someone else
+            elif track.identity and track.consecutive_unknown >= 2:
+                track.identity = None
 
             det.track_id = track.id
             det.face_visible = now - track.face_seen_at < 3.0

@@ -10,6 +10,7 @@ numpy>=1.26
 opencv-python>=4.8
 ultralytics>=8.2
 pyttsx3>=2.90
+faster-whisper>=1.1
 imageio-ffmpeg>=0.5
 cryptography>=42
 segno>=1.6

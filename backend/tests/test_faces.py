@@ -164,3 +164,11 @@ def test_a_small_face_seen_in_two_crops_goes_to_one_person(scene):
     stranger, insider = scene.analyze(frame, people([500, 300, 660, 700], [580, 280, 700, 700]), 0.36)
     assert insider.face_visible and insider.name == "Carlo"
     assert not stranger.face_visible
+
+
+def test_poor_quality_face_never_matches_insider(scene, monkeypatch):
+    # Even if embedding matches Carlo, a blurry face must not produce a positive insider match.
+    monkeypatch.setattr(scene, "_embed", lambda img, row: (FEATURES[INSIDER], 5.0))
+    ev = scene._evidence(np.zeros((200, 200, 3), np.uint8), face(), 0.46)
+    assert ev.face_visible is True and ev.quality_ok is False and ev.name is None
+

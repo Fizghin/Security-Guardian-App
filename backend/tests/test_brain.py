@@ -185,9 +185,38 @@ def test_insider_turning_away_is_still_trusted(brain):
     assert brain.threat_level == 0
 
 
-def test_stranger_with_visible_face_next_to_insider_escalates(brain):
+def test_stranger_with_visible_face_next_to_insider_greets_visitor(brain):
+    prompts = []
+    brain.on_visitor_prompt = lambda cam_id, hosts, text: prompts.append((cam_id, hosts, text))
+    brain.process([person("known", "Alex", face=True), person("unknown", face=True)])
+    assert brain.threat_level == 0
+    assert brain.visitor_active is True
+    assert brain.visitor_hosts == ["Alex"]
+    assert brain.visitor_status == "asking"
+    assert len(brain.speaker.said) == 1
+    assert "Alex" in brain.speaker.said[0]
+    assert "VISITOR" in brain.events.types()
+    assert len(prompts) == 1
+    # Staying with the insider does not trigger intruder escalation.
+    advance(brain, 15, [person("known", "Alex", face=True), person("unknown", face=True)])
+    assert brain.threat_level == 0
+    # Leaving clears the visitor session.
+    advance(brain, 11, [])
+    assert brain.visitor_active is False
+
+
+def test_stranger_with_visible_face_next_to_insider_escalates_when_visitor_greeting_off(brain):
+    brain.settings.update({"ai": {"greet_visitors": False}})
     brain.process([person("known", "Alex", face=True), person("unknown", face=True)])
     assert brain.threat_level == 1
+
+
+def test_visitor_stands_down_initial_level1_when_insider_recognised(brain):
+    brain.process([person("unknown", face=True)])
+    assert brain.threat_level == 1
+    advance(brain, 1, [person("known", "Alex", face=True), person("unknown", face=True)])
+    assert brain.threat_level == 0
+    assert brain.visitor_active is True
 
 
 def test_disarmed_ignores_people(brain):

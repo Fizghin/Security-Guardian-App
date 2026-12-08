@@ -287,6 +287,9 @@ class CameraUnit:
                                         bbox=[w * 0.35, h * 0.2, w * 0.65, h * 0.95]))
             evidence.append(FaceEvidence())
         self.tracker.update(detections, evidence, now, det.face_match_threshold, det.identify_seconds, recognition)
+        if recognition and any(d.status == "unknown" and not d.simulated for d in detections):
+            if any(d.status == "known" for d in detections) or self.brain.visitor_active:
+                self.faces.cache_visitor_candidate(self.id, frame, det.face_match_threshold, detections=detections)
         self._detections, self._detections_time = detections, now
         self._judging = [frame, detections, None]
         try:
@@ -329,6 +332,11 @@ class CameraUnit:
         cfg = self.cfg
         src = self.source.status()
         kind, _ = parse_source(cfg.source)
+        brain_status = self.brain.status()
+        cand = self.faces.visitor_candidate_info(self.id)
+        visitor = brain_status["visitor"]
+        visitor["face_ready"] = cand is not None
+        visitor["face_thumbnail"] = cand["thumbnail"] if cand else None
         return {
             "id": cfg.id,
             "name": cfg.name,
@@ -338,7 +346,7 @@ class CameraUnit:
             **src,
             "pipeline": {"fps": self.fps if src["connected"] else 0.0, "motion": self.motion,
                          "test_seconds_left": max(0, int(self.simulate_until - time.time())), "error": self.error},
-            **self.brain.status(),
+            **brain_status,
             "recording": self.recorder.status(),
             "zones_mismatch": self.zones_mismatch(),
         }
@@ -364,6 +372,11 @@ class CameraManager:
         self.schedule_waiting = False  # a scheduled disarm is waiting for an alarm to end
         self.prune: Callable[[int], int] = lambda days: prune_media(days, self.events)
         self._pruned_at = time.monotonic()  # the server prunes once when it starts
+        self.on_visitor_prompt: Callable[[str, list[str], str], None] | None = None
+
+    def _handle_visitor_prompt(self, camera_id: str, hosts: list[str], text: str) -> None:
+        if self.on_visitor_prompt:
+            self.on_visitor_prompt(camera_id, hosts, text)
 
     # ---- lifecycle ---------------------------------------------------------------
     def start(self) -> None:
@@ -392,6 +405,7 @@ class CameraManager:
                 if unit is None:
                     unit = self.units[cam_id] = CameraUnit(cfg, self.settings, notifier=self.notifier,
                                                            events=self.events, hub=self.hub)
+                    unit.brain.on_visitor_prompt = self._handle_visitor_prompt
                     unit.recorder.configure(rec.preroll_seconds, rec.postroll_seconds, rec.max_clip_seconds)
                     unit.start()
                     continue

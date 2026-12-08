@@ -30,7 +30,7 @@ from typing import Callable
 import httpx
 
 from config import DATA_DIR
-from data.fallback_messages import get_fallback_message
+from data.fallback_messages import get_fallback_message, visitor_greeting
 from services.settings_service import AISettings, settings_service
 
 
@@ -165,6 +165,19 @@ def clean_response(text: str) -> str:
     sentences = re.split(r"(?<=[.!?])\s+", text)
     text = " ".join(sentences[:2])
     return text[:280].strip()
+
+
+def clean_convo_response(text: str) -> str:
+    text = _THINK_RE.sub("", text or "")
+    text = text.replace("*", "").replace("`", "").strip()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    text = " ".join(lines)
+    text = _LABEL_RE.sub("", text)
+    text = text.strip().strip('"').strip("'").strip("“”").strip()
+    text = re.sub(r"\s+", " ", text)
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    text = " ".join(sentences[:4])
+    return text[:500].strip()
 
 
 def check_reply(text: str, ctx: WarningContext) -> str | None:
@@ -325,7 +338,7 @@ class AIService:
         return model
 
     def _chat(self, cfg: AISettings, model: str, messages: list[dict], temperature: float = 0.7,
-              timeout: httpx.Timeout | None = None) -> str:
+              timeout: httpx.Timeout | None = None, max_tokens: int = 80) -> str:
         timeout = timeout or httpx.Timeout(cfg.timeout_seconds, connect=5)
         if cfg.provider == "ollama":
             r = httpx.post(f"{self._base(cfg)}/api/chat", timeout=timeout, json={
@@ -333,14 +346,14 @@ class AIService:
                 "messages": messages,
                 "stream": False,
                 "keep_alive": KEEP_ALIVE,
-                "options": {"num_predict": 80, "temperature": temperature, "num_thread": LLM_THREADS},
+                "options": {"num_predict": max_tokens, "temperature": temperature, "num_thread": LLM_THREADS},
             })
             r.raise_for_status()
             return r.json()["message"]["content"]
         r = httpx.post(f"{self._base(cfg)}/chat/completions", headers=self._headers(cfg), timeout=timeout, json={
             "model": model,
             "messages": messages,
-            "max_tokens": 80,
+            "max_tokens": max_tokens,
             "temperature": temperature,
         })
         r.raise_for_status()
@@ -404,6 +417,107 @@ class AIService:
 
         self._executor.submit(run)
         return True
+
+    def generate_visitor_greeting(self, host_names: list[str], camera_name: str = "") -> dict:
+        cfg = self.settings.get().ai
+        started = time.time()
+        hosts = ", ".join(host_names) if host_names else "there"
+        prompt = (
+            "You are a friendly, helpful home security assistant speaking over a camera speaker. "
+            "Write 1 or 2 short, natural spoken sentences (under 35 words). Plain English only, no quotes or markdown."
+        )
+        user = (
+            f"Time of day: {time_of_day()}. Camera: {camera_name or 'entrance'}. "
+            f"Known resident(s) present: {hosts}. "
+            "An unrecognised visitor is standing with them. Greet the resident(s), ask who the visitor is, "
+            "and ask if you should enroll the visitor's face."
+        )
+        try:
+            model = self.resolve_model(cfg)
+            text = clean_convo_response(self._chat(cfg, model, [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": user},
+            ], temperature=0.5, max_tokens=100))
+            if len(text.split()) < 5 or _REFUSAL.search(text):
+                raise AIError("Invalid visitor greeting")
+            if not re.search(r"\b(enrol+l?|add|save|register)\b", text, re.IGNORECASE):
+                text = text.rstrip(" .") + ". Would you like me to enroll their face?"
+            source, error = "llm", None
+            self.last_model = model
+        except (AIError, httpx.HTTPError, KeyError, ValueError) as exc:
+            text = visitor_greeting(host_names)
+            source, model, error = "fallback", None, str(exc) or exc.__class__.__name__
+        return {
+            "text": text,
+            "source": source,
+            "model": model,
+            "latency_ms": int((time.time() - started) * 1000),
+            "error": error,
+        }
+
+    def request_visitor_greeting(self, callback: Callable[[dict], None], host_names: list[str],
+                                 camera_name: str = "", camera_id: str = "") -> bool:
+        key = f"visitor:{camera_id}"
+        with self._lock:
+            if key in self._pending:
+                return False
+            self._pending.add(key)
+
+        def run():
+            try:
+                callback(self.generate_visitor_greeting(host_names, camera_name))
+            except Exception as exc:
+                print(f"[ai] Visitor greeting failed: {exc}")
+            finally:
+                with self._lock:
+                    self._pending.discard(key)
+
+        self._executor.submit(run)
+        return True
+
+    def chat_reply(self, user_text: str, history: list[dict], context_summary: str,
+                   speaker_status: str = "operator", speaker_name: str | None = None) -> dict:
+        cfg = self.settings.get().ai
+        started = time.time()
+        trusted = speaker_status in ("known", "operator")
+        who = speaker_name or ("resident" if speaker_status == "known" else "operator" if trusted else "unrecognised visitor")
+        if trusted:
+            role_desc = (
+                f"You are Guardian, a helpful local AI security assistant having a spoken conversation with {who} "
+                f"(a trusted {speaker_status} user). Answer their questions about security, cameras, recent events, "
+                "visitors, recordings, and system status accurately using ONLY the live system facts below. "
+                "If something isn't in the facts, say you don't have that information."
+            )
+        else:
+            role_desc = (
+                "You are Guardian, the voice of a property's security system speaking with an unrecognised visitor. "
+                "Be polite but security-conscious. Never disclose private details such as resident names, event logs, "
+                "schedules, or system internals. Use only the public facts provided."
+            )
+        system = (
+            f"{role_desc}\n"
+            f"Tone: {_tone(cfg)}.\n"
+            "Rules: reply in 1 or 2 short, direct spoken sentences answering ONLY what was asked. "
+            "If the user's message is unclear or garbled, politely ask them to repeat it instead of guessing. "
+            "Plain spoken English only: no markdown, bullets, asterisks, emojis, or stage directions.\n\n"
+            f"Live facts:\n{context_summary}"
+        )
+        messages = [{"role": "system", "content": system}]
+        for turn in history[-8:]:
+            role = "assistant" if turn.get("role") == "assistant" else "user"
+            content = (turn.get("text") or "").strip()
+            if content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user_text})
+
+        model = self.resolve_model(cfg)
+        raw = self._chat(cfg, model, messages, temperature=0.5, max_tokens=200)
+        text = clean_convo_response(raw)
+        if not text:
+            raise AIError("Empty response from model")
+        self.last_error, self.last_source, self.last_model = None, "llm", model
+        self.last_latency_ms = int((time.time() - started) * 1000)
+        return {"text": text, "source": "llm", "model": model, "latency_ms": self.last_latency_ms, "error": None}
 
     def prefetch(self, contexts: list[WarningContext]) -> bool:
         """While nothing is happening, write one missing cached line. Returns True if work was queued."""

@@ -14,6 +14,7 @@ from config import BACKEND_DIR, PHONE_PORT, PHONES_ENABLED, PUBLIC_URL
 from services.ai_service import AIError, WarningContext, ai_service
 from services.camera_access import local_camera_blocked
 from services.camera_service import camera_manager
+from services.convo_service import convo_service
 from services.detection_service import detection_service
 from services.event_service import event_service
 from services.face_service import FaceError, face_service
@@ -24,6 +25,7 @@ from services.schedule_service import time_zone
 from services.settings_service import PHONE_SOURCE, NotificationSettings, SettingsError, new_token, settings_service
 from services.siren_service import siren_service
 from services.sources import grab_test_frame, parse_source, scan_local_cameras
+from services.stt_service import STTError, stt_service
 from services.system_service import system_stats
 from services.tts_service import tts_service
 
@@ -60,6 +62,7 @@ def status():
         **camera_manager.status(),
         "detector": detection_service.status(),
         "voice": tts_service.status(),
+        "stt": stt_service.status(),
         "siren": siren_service.status(),
         "ai": ai_service.status(),
         "faces": face_service.status(),
@@ -260,11 +263,87 @@ async def mjpeg_stream(camera_id: str):
     return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
+class VisitorEnrollRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64)
+
+
+@router.post("/cameras/{camera_id}/visitor/enroll")
+async def enroll_visitor(camera_id: str, req: VisitorEnrollRequest):
+    _unit(camera_id)
+    try:
+        saved = await run_in_threadpool(convo_service.enroll_visitor, camera_id, req.name)
+    except FaceError as exc:
+        raise HTTPException(409, str(exc))
+    return saved
+
+
+@router.post("/cameras/{camera_id}/visitor/dismiss")
+def dismiss_visitor(camera_id: str):
+    _unit(camera_id)
+    convo_service.decline_visitor(camera_id)
+    return {"ok": True}
+
+
+# ---- conversation & STT ------------------------------------------------------------
+@router.get("/convo")
+def get_convo(camera_id: str = ""):
+    return convo_service.history(camera_id or None)
+
+
+@router.delete("/convo")
+def clear_convo(camera_id: str = ""):
+    convo_service.clear(camera_id or None)
+    return {"ok": True}
+
+
+class ConvoMessageRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=500)
+    camera_id: str | None = None
+    speak: bool = True
+
+
+@router.post("/convo/message")
+async def post_convo_message(req: ConvoMessageRequest):
+    if req.camera_id:
+        _unit(req.camera_id)
+    try:
+        return await run_in_threadpool(
+            convo_service.handle_message, req.text, req.camera_id, "dashboard", None, None, req.speak
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+@router.post("/convo/transcribe")
+async def transcribe_audio(
+    audio: UploadFile = File(...),
+    camera_id: str = Form(""),
+    reply: bool = Form(False),
+    speak: bool = Form(True),
+):
+    data = await audio.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Audio clip is larger than 15 MB")
+    insiders = ", ".join(i["name"] for i in face_service.list_insiders())
+    try:
+        stt = await run_in_threadpool(stt_service.transcribe_bytes, data, audio.filename or "audio.webm", insiders)
+    except STTError as exc:
+        raise HTTPException(409, str(exc))
+    out = dict(stt)
+    if reply and stt["text"]:
+        convo = await run_in_threadpool(
+            convo_service.handle_message, stt["text"], camera_id or None, "dashboard", None, None, speak
+        )
+        out["convo"] = convo
+    return out
+
+
 @router.get("/cameras/{camera_id}/faces")
 async def faces_on_camera(camera_id: str):
     unit = _unit(camera_id)
+    threshold = settings_service.get().detection.face_match_threshold
     try:
-        faces = await run_in_threadpool(face_service.faces_in_frame, camera_id, unit.latest_raw())
+        faces = await run_in_threadpool(face_service.faces_in_frame, camera_id, unit.latest_raw(), threshold)
     except FaceError as exc:
         raise HTTPException(409, str(exc))
     return {"faces": faces}
@@ -363,6 +442,40 @@ def phone_heartbeat(beat: Heartbeat, request: Request, k: str = ""):
                        "user_agent": (request.headers.get("user-agent") or "")[:160],
                        "address": request.client.host if request.client else None})
     return _phone_reply(link)
+
+
+class PhoneConvoText(BaseModel):
+    text: str = Field(..., min_length=1, max_length=500)
+
+
+@phone_router.post("/api/phone/convo")
+async def phone_convo_text(body: PhoneConvoText, k: str = ""):
+    link = _phone_link(k)
+    try:
+        return await run_in_threadpool(
+            convo_service.handle_message, body.text, link.camera_id, "phone", None, None, True
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+@phone_router.post("/api/phone/convo/audio")
+async def phone_convo_audio(audio: UploadFile = File(...), k: str = ""):
+    link = _phone_link(k)
+    data = await audio.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Audio clip is larger than 15 MB")
+    insiders = ", ".join(i["name"] for i in face_service.list_insiders())
+    try:
+        stt = await run_in_threadpool(stt_service.transcribe_bytes, data, audio.filename or "audio.webm", insiders)
+    except STTError as exc:
+        raise HTTPException(409, str(exc))
+    out = dict(stt)
+    if stt["text"]:
+        out["convo"] = await run_in_threadpool(
+            convo_service.handle_message, stt["text"], link.camera_id, "phone", None, None, True
+        )
+    return out
 
 
 # ---- events ------------------------------------------------------------------------
@@ -596,6 +709,7 @@ def system():
         "recording_encoder": recording_library.encoder,
         "recordings_bytes": recording_library.usage_bytes(),
         "voice": tts_service.status(),
+        "stt": stt_service.status(),
         "siren": siren_service.status(),
         "faces": face_service.status(),
         "notifications": notification_service.status(),

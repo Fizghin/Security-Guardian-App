@@ -111,7 +111,7 @@ def pairing_urls(token: str) -> list[str]:
 
 
 def qr_svg(text: str) -> str:
-    return segno.make(text, error="m").svg_inline(scale=6, border=2, dark="#000", light="#fff")
+    return segno.make(text, error="m").svg_inline(scale=1, border=3, dark="#000", light="#fff", omitsize=True)
 
 
 class PhoneLink:

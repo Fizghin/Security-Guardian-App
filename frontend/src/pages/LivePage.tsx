@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { Camera, FlaskConical, LayoutGrid, Megaphone, Square } from 'lucide-react'
 import { api, type CameraStatus, type SecurityEvent, type Status } from '../api'
+import ConvoPanel from '../components/ConvoPanel'
 import EventRow, { EventPicture } from '../components/EventRow'
 import LiveVideo from '../components/LiveVideo'
 import RecordingPlayer from '../components/RecordingPlayer'
@@ -35,6 +36,9 @@ const SOURCE_LABEL: Record<string, string> = {
   fallback: 'pre-written line',
   operator: 'typed by you',
   greeting: 'greeting',
+  visitor_greeting: 'visitor greeting',
+  convo: 'conversation',
+  assistant: 'assistant',
 }
 
 const speakerText = (c: CameraStatus) =>
@@ -286,6 +290,7 @@ export default function LivePage() {
         )}
 
         {status && selected && <Controls camera={selected} status={status} />}
+        {status && selected && <ConvoPanel camera={selected} status={status} />}
       </div>
 
       <div className="space-y-4">

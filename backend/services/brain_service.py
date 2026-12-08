@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Callable, List
 
-from data.fallback_messages import greeting
+from data.fallback_messages import greeting, visitor_greeting
 from models.domain import Detection
 from services.ai_service import WarningContext, ai_service
 from services.event_service import event_service
@@ -27,7 +27,7 @@ from services.settings_service import settings_service
 LEVEL_NAMES = {0: "Clear", 1: "Person detected", 2: "Loitering", 3: "Intruder", 4: "Alarm"}
 SEVERITY = {1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "CRITICAL"}
 # Events that keep a picture of the moment for the event log
-PICTURE_EVENTS = {"INSIDER", "DETECTION", "ESCALATION", "ALERT"}
+PICTURE_EVENTS = {"INSIDER", "DETECTION", "ESCALATION", "ALERT", "VISITOR"}
 ALERT_REPEAT_SECONDS = 120
 INSIDER_LOG_SECONDS = 300
 PRESENCE_SECONDS = 3  # no voice warnings once nobody has been seen for this long
@@ -74,6 +74,17 @@ class CameraBrain:
         self.last_message_time: float | None = None
         self.last_message_source: str | None = None
 
+        self.visitor_active = False
+        self.visitor_hosts: List[str] = []
+        self.visitor_status = "idle"  # idle | asking | enrolled | declined
+        self.visitor_started: float | None = None
+        self.visitor_last_seen: float | None = None
+        self.visitor_greeted_at: float | None = None
+        self.visitor_enrolled_name: str | None = None
+        self.visitor_prompt_text: str | None = None
+        self._visitor_generation = 0
+        self.on_visitor_prompt: Callable[[str, List[str], str], None] | None = None
+
         recorder.on_finished = self._on_recording_finished
 
     @property
@@ -109,15 +120,33 @@ class CameraBrain:
                 if name not in self._insider_logged or now - self._insider_logged[name] >= INSIDER_LOG_SECONDS:
                     self._insider_logged[name] = now
                     self._log("INSIDER", f"Recognised {name}")
-                self._maybe_greet(name, now)
 
             real_unknown = [d for d in unknown if not d.simulated]
+            grace = cfg.detection.insider_grace_seconds
+            recent = [n for n, t in self._insider_seen.items() if now - t <= grace]
             if real_unknown:
                 # An insider who turns away from the camera should not trigger an alarm.
-                grace = cfg.detection.insider_grace_seconds
-                recent = [n for n, t in self._insider_seen.items() if now - t <= grace]
                 if recent and not any(d.face_visible for d in real_unknown) and len(persons) <= len(recent):
                     unknown = [d for d in unknown if d.simulated]
+                    real_unknown = []
+
+            accompanied = (
+                cfg.ai.greet_visitors
+                and cfg.armed
+                and bool(real_unknown)
+                and (bool(known) or (self.visitor_active and bool(recent)))
+            )
+            if accompanied:
+                hosts = self.insiders_in_view or sorted(recent)
+                if self.incident_start is not None and not self.manual and self.threat_level <= 2 and not self.simulated:
+                    self._end_incident(now, f"Recognised {', '.join(hosts)} with visitor")
+                self._handle_visitor(hosts, now)
+                unknown = [d for d in unknown if d.simulated]
+            else:
+                for name in self.insiders_in_view:
+                    self._maybe_greet(name, now)
+                if self.visitor_active and (known or pending or real_unknown):
+                    self.visitor_last_seen = now
 
             if unknown and cfg.armed:
                 if self.incident_start is None:
@@ -149,6 +178,71 @@ class CameraBrain:
         self._set_message(text, "greeting")
         self._log("GREETING", f"Greeted {name}: {text}")
 
+    def _handle_visitor(self, hosts: List[str], now: float) -> None:
+        self.visitor_active = True
+        self.visitor_hosts = list(hosts)
+        self.visitor_last_seen = now
+        if self.visitor_started is None:
+            self.visitor_started = now
+            self.visitor_status = "asking"
+            self.visitor_enrolled_name = None
+            self.visitor_prompt_text = None
+        if self.visitor_greeted_at is not None:
+            return
+        self.visitor_greeted_at = now
+        for name in hosts:
+            self._greeted[name] = now
+        gen = self._visitor_generation
+        if hasattr(self.ai, "request_visitor_greeting"):
+            self.ai.request_visitor_greeting(
+                lambda result: self._deliver_visitor_greeting(result, gen),
+                hosts,
+                self.camera_name(),
+                self.camera_id,
+            )
+        else:
+            self._deliver_visitor_greeting({"text": visitor_greeting(hosts), "source": "fallback"}, gen)
+
+    def _deliver_visitor_greeting(self, result: dict, gen: int) -> None:
+        with self._lock:
+            if gen != self._visitor_generation or not self.visitor_active or not self.armed:
+                return
+            text = result["text"]
+            self.visitor_prompt_text = text
+            self._set_message(text, "visitor_greeting")
+            hosts = list(self.visitor_hosts)
+        ai = self.settings.get().ai
+        if ai.voice_enabled:
+            self.speaker.say(text, ai.voice_rate)
+        self._log("VISITOR", f"Visitor with {', '.join(hosts)}: {text}")
+        if self.on_visitor_prompt:
+            try:
+                self.on_visitor_prompt(self.camera_id, hosts, text)
+            except Exception as exc:
+                print(f"[brain:{self.camera_id}] Visitor prompt callback failed: {exc}")
+
+    def mark_visitor_enrolled(self, name: str) -> None:
+        with self._lock:
+            self.visitor_status = "enrolled"
+            self.visitor_enrolled_name = name
+            self._log("VISITOR", f"Enrolled visitor {name} from {self.camera_name()}")
+
+    def mark_visitor_declined(self) -> None:
+        with self._lock:
+            if self.visitor_active:
+                self.visitor_status = "declined"
+
+    def _clear_visitor(self) -> None:
+        self._visitor_generation += 1
+        self.visitor_active = False
+        self.visitor_hosts = []
+        self.visitor_status = "idle"
+        self.visitor_started = None
+        self.visitor_last_seen = None
+        self.visitor_greeted_at = None
+        self.visitor_enrolled_name = None
+        self.visitor_prompt_text = None
+
     # ---- state machine --------------------------------------------------
     def _begin_incident(self, now: float, simulated: bool = False) -> None:
         self._incident_id += 1
@@ -164,9 +258,12 @@ class CameraBrain:
         self.last_alert_time = 0.0
 
     def _update(self, now: float) -> None:
+        esc = self.settings.get().escalation
+        if self.visitor_active:
+            if not self.armed or self.visitor_last_seen is None or now - self.visitor_last_seen >= esc.clear_after:
+                self._clear_visitor()
         if self.incident_start is None:
             return
-        esc = self.settings.get().escalation
         if not self.manual and (self.last_seen is None or now - self.last_seen >= esc.clear_after):
             self._end_incident(now, "Person left the area")
             return
@@ -306,6 +403,7 @@ class CameraBrain:
 
     def reset(self, reason: str = "Alarm reset") -> bool:
         with self._lock:
+            self._clear_visitor()
             if self.incident_start is None:
                 self.speaker.siren(False)
                 return False
@@ -314,6 +412,7 @@ class CameraBrain:
 
     def disarm(self) -> None:
         with self._lock:
+            self._clear_visitor()
             if self.incident_start is not None and not self.manual:
                 self._end_incident(self.clock(), "System disarmed")
 
@@ -354,4 +453,12 @@ class CameraBrain:
                 "last_message": self.last_message,
                 "last_message_time": self.last_message_time,
                 "last_message_source": self.last_message_source,
+                "visitor": {
+                    "active": self.visitor_active,
+                    "status": self.visitor_status,
+                    "hosts": list(self.visitor_hosts),
+                    "started": self.visitor_started,
+                    "enrolled_name": self.visitor_enrolled_name,
+                    "prompt": self.visitor_prompt_text,
+                },
             }

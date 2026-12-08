@@ -85,3 +85,16 @@ def test_simulated_person_is_always_a_stranger():
     d = Detection(class_name="person", confidence=0.99, bbox=[0, 0, 100, 250], simulated=True)
     tr.update([d], [FaceEvidence()], 0, T, 5.0, True)
     assert d.status == "unknown"
+
+
+def test_identity_clears_promptly_when_different_person_replaces_insider():
+    tr = Tracker()
+    # Insider builds up votes over many frames
+    for i in range(20):
+        d = run(tr, i * 0.4, [FaceEvidence(True, True, "Sam", 0.85)])[0]
+    assert d.status == "known" and d.identity == "Sam"
+    # Two clear looks at a stranger's face immediately revoke Sam's identity
+    run(tr, 8.4, [FaceEvidence(True, True, None, 0.1)])
+    d = run(tr, 8.8, [FaceEvidence(True, True, None, 0.1)])[0]
+    assert d.status == "unknown" and d.identity is None
+

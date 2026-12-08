@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Plus, RefreshCw, Send, Sparkles, Trash2 } from 'lucide-react'
-import { api, type AITestResult, type NotificationChannel, type NotificationResult, type ScheduleRule, type Settings, type SettingsPatch, type Status } from '../api'
+import { api, type AITestResult, type NotificationChannel, type NotificationResult, type ScheduleRule, type Settings, type SettingsPatch, type Status, type STTStatus } from '../api'
 import CamerasSection from '../components/CamerasSection'
 import { Button, Card, Dot, ErrorNote, Field, Slider, Toggle } from '../components/ui'
 import { cx } from '../lib/cx'
@@ -109,6 +109,7 @@ const modelFields = (ai: Settings['ai']) => ({
   base_url: ai.base_url,
   model: ai.model,
   timeout_seconds: ai.timeout_seconds,
+  stt_url: ai.stt_url,
 })
 
 const voiceFields = (ai: Settings['ai']) => ({
@@ -119,6 +120,9 @@ const voiceFields = (ai: Settings['ai']) => ({
   persistence: ai.persistence,
   greet_insiders: ai.greet_insiders,
   greet_cooldown_minutes: ai.greet_cooldown_minutes,
+  greet_visitors: ai.greet_visitors,
+  convo_enabled: ai.convo_enabled,
+  server_mic_enabled: ai.server_mic_enabled,
 })
 
 function ModelSection({ value, save }: { value: Settings['ai']; save: Save }) {
@@ -234,6 +238,9 @@ function ModelSection({ value, save }: { value: Settings['ai']; save: Save }) {
         <Field label="Time limit" hint="After this, a pre-written line is spoken instead">
           <NumberInput value={d.draft.timeout_seconds} min={5} max={180} suffix="sec" onChange={(v) => d.set('timeout_seconds', v)} />
         </Field>
+        <Field label="Speech-to-text endpoint (optional)" hint="Leave empty for built-in local STT, or enter a Whisper /audio/transcriptions URL">
+          <input className="input font-mono" value={d.draft.stt_url} placeholder="Built-in local STT" onChange={(e) => d.set('stt_url', e.target.value)} />
+        </Field>
         {provider === 'openai' && (
           <Field label="API key" hint="Only if your server requires one">
             <input
@@ -279,21 +286,25 @@ function toneText(intimidation: number, humor: number) {
   return tone
 }
 
-function VoiceSection({ value, save, voice }: { value: Settings['ai']; save: Save; voice?: { available: boolean | null; engine: string | null; error: string | null } }) {
+function VoiceSection({ value, save, voice, stt }: { value: Settings['ai']; save: Save; voice?: { available: boolean | null; engine: string | null; error: string | null }; stt?: STTStatus }) {
   const d = useDraft(voiceFields(value))
   const repeat = Math.round(40 - 0.32 * d.draft.persistence)
 
   return (
     <Section id="voice" title="Voice and personality" dirty={d.dirty} onReset={d.reset} onSave={() => save({ ai: d.changes })}>
-      <div className="text-sm">
+      <div className="space-y-2 text-sm">
         {voice?.available === false ? (
           <ErrorNote>
             No speech engine on the server ({voice.error?.replace(/[.!\s]+$/, "")}). On Linux install <span className="font-mono">espeak-ng</span>; Windows and macOS
             have one built in.
           </ErrorNote>
         ) : (
-          <span className="text-zinc-400">Speech engine: {voice?.engine ?? 'checking…'}</span>
+          <div className="text-zinc-400">Speech engine: {voice?.engine ?? 'checking…'}</div>
         )}
+        <div className="text-zinc-400">
+          Speech recognition (STT):{' '}
+          {stt?.available ? stt.engine : stt?.available === false ? `Unavailable (${stt.error ?? 'browser fallback active'})` : 'checking…'}
+        </div>
       </div>
       <Toggle checked={d.draft.voice_enabled} onChange={(v) => d.set('voice_enabled', v)} label="Speak warnings aloud" description="When off, warnings are still written to the log and shown on the live view." />
       <Slider label="Speaking rate" value={d.draft.voice_rate} min={80} max={300} step={5} format={(v) => `${v} wpm`} onChange={(v) => d.set('voice_rate', v)} />
@@ -316,6 +327,26 @@ function VoiceSection({ value, save, voice }: { value: Settings['ai']; save: Sav
       {d.draft.greet_insiders && (
         <Slider label="Greet the same person at most every" value={d.draft.greet_cooldown_minutes} min={1} max={720} step={1} format={(v) => (v >= 60 ? `${(v / 60).toFixed(v % 60 ? 1 : 0)} h` : `${v} min`)} onChange={(v) => d.set('greet_cooldown_minutes', v)} />
       )}
+      <div className="space-y-4 border-t border-zinc-800 pt-4">
+        <Toggle
+          checked={d.draft.greet_visitors}
+          onChange={(v) => d.set('greet_visitors', v)}
+          label="Greet visitors with recognised insiders"
+          description="When an unrecognised person arrives alongside a known insider, greet them, ask who the visitor is, and offer to enrol their face instead of raising an alarm."
+        />
+        <Toggle
+          checked={d.draft.convo_enabled}
+          onChange={(v) => d.set('convo_enabled', v)}
+          label="Two-way conversation and security Q&A"
+          description="Let insiders and operators ask security questions, enrol visitors by voice, and chat through the assistant."
+        />
+        <Toggle
+          checked={d.draft.server_mic_enabled}
+          onChange={(v) => d.set('server_mic_enabled', v)}
+          label="Listen on this computer's microphone (hands-free)"
+          description="Continuously listen for spoken replies on the Guardian host computer (Windows). Browser and phone mic buttons work even when this is off."
+        />
+      </div>
     </Section>
   )
 }
@@ -419,7 +450,7 @@ function DetectionSection({ value, save }: { value: Settings['detection']; save:
       </div>
       {d.draft.face_recognition && (
         <div className="grid gap-5 sm:grid-cols-2">
-          <Slider label="Face match strictness" value={d.draft.face_match_threshold} min={0.2} max={0.8} step={0.01} format={(v) => v.toFixed(2)} onChange={(v) => d.set('face_match_threshold', v)} hint="Higher is stricter. 0.36 suits most cameras." />
+          <Slider label="Face match strictness" value={d.draft.face_match_threshold} min={0.2} max={0.8} step={0.01} format={(v) => v.toFixed(2)} onChange={(v) => d.set('face_match_threshold', v)} hint="Higher is stricter. 0.46 suits most cameras." />
           <Slider label="Time to identify someone" value={d.draft.identify_seconds} min={0} max={10} step={0.5} format={(v) => `${v.toFixed(1)} s`} onChange={(v) => d.set('identify_seconds', v)} hint="A new person counts as a stranger after this long without a matching face. Strangers whose face is clearly seen are flagged sooner." />
           <Slider label="Trust after recognition" value={d.draft.insider_grace_seconds} min={0} max={300} step={5} format={(v) => `${v} s`} onChange={(v) => d.set('insider_grace_seconds', v)} hint="Keeps trusting an insider who turns away from the camera" />
         </div>
@@ -792,6 +823,7 @@ function SystemSection() {
         <Stat label="Voice lines ready" value={`${s.ai.ready_lines} prepared · ${s.ai.rejected_replies} rejected`} />
         <Stat label="Recordings" value={`${formatBytes(s.recordings_bytes)} · ${s.recording_encoder}`} />
         <Stat label="Speech" value={s.voice.available ? s.voice.engine : s.voice.available === false ? 'Not available' : 'Checking…'} warn={s.voice.available === false} />
+        <Stat label="Speech recognition" value={s.stt?.available ? s.stt.engine : s.stt?.available === false ? 'Browser fallback' : 'Checking…'} />
         <Stat label="Siren player" value={s.siren.available ? s.siren.player : 'Not available'} warn={!s.siren.available} />
         <Stat label="Face models" value={s.faces.state} warn={s.faces.state === 'error'} />
         <Stat label="Platform" value={`${s.platform} · Python ${s.python}`} />
@@ -866,7 +898,7 @@ export default function SettingsPage({ section }: { section: string }) {
         <CamerasSection key={k(settings.phone)} phoneSettings={settings.phone} savePhone={(phone) => save({ phone })} />
         <ScheduleSection key={k(settings.schedule)} value={settings.schedule} save={save} status={status} />
         <ModelSection key={k({ ...modelFields(settings.ai), key: settings.ai.api_key_set })} value={settings.ai} save={save} />
-        <VoiceSection key={k(voiceFields(settings.ai))} value={settings.ai} save={save} voice={status?.voice} />
+        <VoiceSection key={k(voiceFields(settings.ai))} value={settings.ai} save={save} voice={status?.voice} stt={status?.stt} />
         <DetectionSection key={k(settings.detection)} value={settings.detection} save={save} />
         <EscalationSection key={k(settings.escalation)} value={settings.escalation} save={save} sirenAvailable={status?.siren.available} />
         <RecordingSection key={k(settings.recording)} value={settings.recording} save={save} encoder={sys.data?.recording_encoder} />

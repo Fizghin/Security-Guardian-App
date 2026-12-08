@@ -37,13 +37,14 @@ MODEL_FILES = {
 }
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
-DETECT_SCORE = 0.7      # YuNet candidates below this are ignored entirely
-QUALITY_SCORE = 0.85    # ...and below this they are weak evidence
-QUALITY_MIN_PX = 32     # face side in camera pixels
-QUALITY_MAX_YAW = 0.8   # 0 = frontal, ~1 = full profile
-QUALITY_MIN_SHARPNESS = 15.0
-AMBIGUITY_MARGIN = 0.06  # best insider must beat the runner-up by this much
+DETECT_SCORE = 0.75     # YuNet candidates below this are ignored entirely
+QUALITY_SCORE = 0.88    # ...and below this they are too unreliable to match
+QUALITY_MIN_PX = 36     # face side in camera pixels
+QUALITY_MAX_YAW = 0.65  # 0 = frontal, ~1 = full profile
+QUALITY_MIN_SHARPNESS = 20.0
+AMBIGUITY_MARGIN = 0.08  # best insider must beat the runner-up by this much
 ENROL_MIN_PX = 48
+VISITOR_CACHE_TTL = 180
 
 
 class FaceError(ValueError):
@@ -72,6 +73,7 @@ class FaceService:
         self._recognizer = None
         self._gallery: dict[str, list[tuple[str, np.ndarray]]] = {}
         self._captures: dict[str, tuple[float, np.ndarray, list]] = {}
+        self._visitor_candidates: dict[str, dict] = {}
         self.state = "idle"  # idle | downloading | ready | error
         self.error: str | None = None
 
@@ -160,8 +162,13 @@ class FaceService:
 
     def _match(self, feat: np.ndarray, threshold: float) -> tuple[str | None, float, float]:
         """Returns (name or None, best score, runner-up score)."""
-        scores = sorted(((max(float(np.dot(feat, f)) for _, f in feats), name)
-                         for name, feats in self._gallery.items()), reverse=True)
+        def person_score(feats: list[tuple[str, np.ndarray]]) -> float:
+            sims = sorted((float(np.dot(feat, f)) for _, f in feats), reverse=True)
+            if len(sims) >= 2:
+                return 0.7 * sims[0] + 0.3 * sims[1]
+            return sims[0]
+
+        scores = sorted(((person_score(feats), name) for name, feats in self._gallery.items()), reverse=True)
         if not scores:
             return None, 0.0, 0.0
         best, name = scores[0]
@@ -255,7 +262,7 @@ class FaceService:
             return self._save_photo(name, img, feat)
 
     # ---- enrol from a live camera -----------------------------------------
-    def faces_in_frame(self, camera_id: str, frame) -> list[dict]:
+    def faces_in_frame(self, camera_id: str, frame, threshold: float = 0.46) -> list[dict]:
         """Faces visible right now, with thumbnails, cached briefly for capture_face()."""
         if frame is None:
             raise FaceError("This camera has no picture right now")
@@ -271,7 +278,7 @@ class FaceService:
                 ok, reason = self._quality(face, sharpness)
                 if ok and min(face[2], face[3]) < ENROL_MIN_PX:
                     ok, reason = False, "face too small; step closer to the camera"
-                name, score, _ = self._match(feat, 0.36)
+                name, score, _ = self._match(feat, threshold)
                 out.append({"index": i, "thumbnail": _jpeg_data_url(self._crop(frame, face, 1.2, 160)),
                             "usable": ok, "reason": reason, "match": name, "score": round(score, 2)})
             return out
@@ -305,6 +312,92 @@ class FaceService:
                 raise FaceError(f"Can't use this face: {reason or 'face too small; step closer to the camera'}")
             # Keep a generous crop (not the whole frame) as the stored photo.
             return self._save_photo(name, self._crop(frame, face, 0.6), feat)
+
+    def cache_visitor_candidate(self, camera_id: str, frame, threshold: float = 0.36,
+                                detections: list[Detection] | None = None) -> dict | None:
+        """Keep the sharpest recent unknown face seen on this camera so voice or UI can enroll it."""
+        if frame is None or not self.ensure_ready():
+            return None
+        now = time.time()
+        with self._lock:
+            existing = self._visitor_candidates.get(camera_id)
+            unknown_boxes = [d.bbox for d in detections if d.status == "unknown" and not d.simulated] if detections else None
+            known_names = {d.identity for d in detections if d.status == "known" and d.identity} if detections else set()
+            if detections is not None and not unknown_boxes:
+                if existing and now - existing["timestamp"] <= VISITOR_CACHE_TTL:
+                    return {"thumbnail": existing["thumbnail"], "timestamp": existing["timestamp"]}
+                return None
+
+            faces = sorted((f for f in self._detect(frame) if f[14] >= QUALITY_SCORE),
+                           key=lambda f: f[2] * f[3], reverse=True)[:8]
+            if unknown_boxes is not None:
+                # Only consider faces that actually belong to an unknown person's bounding box.
+                faces = [f for f in faces if any(self._head_fit(f, box) is not None for box in unknown_boxes)]
+
+            best = None
+            for face in faces:
+                if min(face[2], face[3]) < ENROL_MIN_PX:
+                    continue
+                feat, sharpness = self._embed(frame, face)
+                ok, _ = self._quality(face, sharpness)
+                if not ok:
+                    continue
+                matched, score, _ = self._match(feat, threshold)
+                if matched is not None:
+                    continue  # already an enrolled insider
+                if known_names:
+                    # Extra guard so a slightly turned angle of an insider in view is never cached as a visitor.
+                    host_scores = [float(np.dot(feat, f)) for n in known_names for _, f in self._gallery.get(n, ())]
+                    if host_scores and max(host_scores) >= max(0.24, threshold - 0.08):
+                        continue
+                if best is None or sharpness > best["sharpness"]:
+                    best = {
+                        "timestamp": now,
+                        "crop": self._crop(frame, face, 0.6),
+                        "thumbnail": _jpeg_data_url(self._crop(frame, face, 1.2, 160)),
+                        "feat": feat,
+                        "sharpness": sharpness,
+                        "score": round(score, 2),
+                    }
+            if best is None:
+                if existing and now - existing["timestamp"] <= VISITOR_CACHE_TTL:
+                    return {"thumbnail": existing["thumbnail"], "timestamp": existing["timestamp"]}
+                self._visitor_candidates.pop(camera_id, None)
+                return None
+            if existing and now - existing["timestamp"] < 3.0 and existing["sharpness"] > best["sharpness"] * 1.15:
+                return {"thumbnail": existing["thumbnail"], "timestamp": existing["timestamp"]}
+            self._visitor_candidates[camera_id] = best
+            return {"thumbnail": best["thumbnail"], "timestamp": best["timestamp"]}
+
+    def visitor_candidate_info(self, camera_id: str) -> dict | None:
+        now = time.time()
+        with self._lock:
+            cand = self._visitor_candidates.get(camera_id)
+            if not cand or now - cand["timestamp"] > VISITOR_CACHE_TTL:
+                self._visitor_candidates.pop(camera_id, None)
+                return None
+            return {"thumbnail": cand["thumbnail"], "timestamp": cand["timestamp"]}
+
+    def clear_visitor_candidate(self, camera_id: str) -> None:
+        with self._lock:
+            self._visitor_candidates.pop(camera_id, None)
+
+    def enroll_visitor_candidate(self, camera_id: str, name: str, frame=None, threshold: float = 0.36) -> dict:
+        """Enroll the unknown visitor's face from the live frame or recent cached candidate."""
+        name = safe_name(name)
+        if not self.ensure_ready():
+            raise FaceError(self.error or "Face recognition is unavailable")
+        if frame is not None:
+            self.cache_visitor_candidate(camera_id, frame, threshold)
+        now = time.time()
+        with self._lock:
+            cand = self._visitor_candidates.get(camera_id)
+            if not cand or now - cand["timestamp"] > VISITOR_CACHE_TTL:
+                self._visitor_candidates.pop(camera_id, None)
+                raise FaceError("No clear face of the visitor was captured yet. Ask them to face the camera.")
+            saved = self._save_photo(name, cand["crop"], cand["feat"])
+            self._visitor_candidates.pop(camera_id, None)
+            return saved
 
     def check_photo(self, data: bytes, threshold: float) -> list[dict]:
         """Who does Guardian think is in this photo? Used to verify enrolment."""
@@ -363,7 +456,7 @@ class FaceService:
         cx, cy = face[0] + face[2] / 2, face[1] + face[3] / 2
         x1, y1, x2, y2 = box
         w, h = max(1.0, x2 - x1), max(1.0, y2 - y1)
-        if not (x1 <= cx <= x2 and y1 <= cy <= y1 + h * 0.5):
+        if face[2] > w * 0.95 or not (x1 <= cx <= x2 and y1 <= cy <= y1 + h * 0.5):
             return None
         return abs(cx - (x1 + x2) / 2) / w + (cy - y1) / h
 
@@ -442,8 +535,12 @@ class FaceService:
 
     def _evidence(self, img, face, threshold: float, px_scale: float = 1.0) -> FaceEvidence:
         feat, sharpness = self._embed(img, face)
-        ok, _ = self._quality(face, sharpness, px_scale)
-        name, score, _ = self._match(feat, threshold if ok else threshold + 0.05)
+        ok, reason = self._quality(face, sharpness, px_scale)
+        if not ok and reason != "face too small":
+            # Never match blurry, turned-away, or low-confidence faces as insiders.
+            return FaceEvidence(face_visible=True, quality_ok=False, name=None, score=0.0)
+        eff_threshold = threshold if ok else max(threshold + 0.14, 0.58)
+        name, score, _ = self._match(feat, eff_threshold)
         return FaceEvidence(face_visible=True, quality_ok=ok, name=name, score=score)
 
     def status(self) -> dict:

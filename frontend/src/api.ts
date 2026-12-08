@@ -6,7 +6,68 @@ export const SEVERITIES: Severity[] = ['INFO', 'LOW', 'MEDIUM', 'HIGH', 'CRITICA
 
 export type SourceKind = 'none' | 'auto' | 'index' | 'url' | 'file' | 'phone'
 export type AudioOutput = 'server' | 'device' | 'both'
-export type MessageSource = 'llm' | 'cached' | 'fallback' | 'operator' | 'greeting'
+export type MessageSource = 'llm' | 'cached' | 'fallback' | 'operator' | 'greeting' | 'visitor_greeting' | 'convo' | 'assistant'
+
+export interface VisitorState {
+  active: boolean
+  status: 'idle' | 'asking' | 'enrolled' | 'declined'
+  hosts: string[]
+  started: number | null
+  enrolled_name: string | null
+  prompt: string | null
+  face_ready?: boolean
+  face_thumbnail?: string | null
+}
+
+export interface STTStatus {
+  available: boolean | null
+  engine: string | null
+  error: string | null
+  last_latency_ms: number | null
+  mic_listening: boolean
+}
+
+export interface ConvoMessage {
+  id: number
+  role: 'user' | 'assistant'
+  text: string
+  speaker: string | null
+  speaker_status: 'known' | 'operator' | 'unknown' | 'assistant'
+  source: string
+  timestamp: number
+  camera_id: string | null
+  action: string | null
+}
+
+export interface VisitorDialogState {
+  active: boolean
+  stage: string
+  suggested_name?: string | null
+  hosts?: string[]
+  updated_at?: number
+}
+
+export interface ConvoHistory {
+  camera_id: string
+  messages: ConvoMessage[]
+  visitor_dialog: VisitorDialogState
+}
+
+export interface ConvoReply {
+  camera_id: string
+  user: ConvoMessage
+  reply: ConvoMessage
+  spoken: boolean
+  action: string | null
+  visitor_dialog: VisitorDialogState
+}
+
+export interface TranscribeResult {
+  text: string
+  engine: string
+  latency_ms: number
+  convo?: ConvoReply
+}
 
 export interface PhoneInfo {
   battery?: number
@@ -46,6 +107,7 @@ export interface CameraStatus {
   last_message: string | null
   last_message_time: number | null
   last_message_source: MessageSource | null
+  visitor?: VisitorState
   recording: { active: boolean; file: string | null; started: number | null; stopping: boolean }
   /** The picture changed shape since the zones were drawn (e.g. a phone turned on its side). */
   zones_mismatch: boolean
@@ -60,6 +122,7 @@ export interface Status {
   detector: { loaded: boolean; model: string; device: string | null; inference_ms: number | null; error: string | null }
   siren: { active: boolean; available: boolean; player: string | null; started_at: number | null }
   voice: { available: boolean | null; engine: string | null; error: string | null; speaking: boolean; queued: number }
+  stt?: STTStatus
   ai: AIStatus
   faces: FaceStatus
   phone: { enabled: boolean; port: number }
@@ -257,6 +320,10 @@ export interface Settings {
     voice_rate: number
     greet_insiders: boolean
     greet_cooldown_minutes: number
+    greet_visitors: boolean
+    convo_enabled: boolean
+    stt_url: string
+    server_mic_enabled: boolean
   }
   phone: { fps: number; max_width: number; quality: number }
   schedule: { enabled: boolean; rules: ScheduleRule[] }
@@ -326,6 +393,7 @@ export interface SystemInfo {
   recording_encoder: string
   recordings_bytes: number
   voice: Status['voice']
+  stt?: STTStatus
   siren: Status['siren']
   faces: FaceStatus
   ai: AIStatus
@@ -397,7 +465,23 @@ export const api = {
   scanCameras: () => request<{ cameras: { index: number; width: number; height: number; in_use?: boolean }[] }>('/api/cameras/scan'),
   testIntrusion: (id: string, seconds: number) =>
     request<{ ok: boolean; seconds: number }>(`${cam(id)}/test-intrusion`, json('POST', { seconds })),
+  enrollVisitor: (id: string, name: string) =>
+    request<{ name: string; file: string; warning: string | null }>(`${cam(id)}/visitor/enroll`, json('POST', { name })),
+  dismissVisitor: (id: string) => request<{ ok: boolean }>(`${cam(id)}/visitor/dismiss`, json('POST')),
   cameraFaces: (id: string) => request<{ faces: LiveFace[] }>(`${cam(id)}/faces`),
+
+  convo: (cameraId?: string) => request<ConvoHistory>(`/api/convo${query({ camera_id: cameraId })}`),
+  clearConvo: (cameraId?: string) => request<{ ok: boolean }>(`/api/convo${query({ camera_id: cameraId })}`, { method: 'DELETE' }),
+  sendConvoMessage: (text: string, cameraId?: string, speak = true) =>
+    request<ConvoReply>('/api/convo/message', json('POST', { text, camera_id: cameraId, speak })),
+  transcribeAudio: (audio: Blob, cameraId?: string, reply = true, speak = true, filename = 'speech.webm') => {
+    const form = new FormData()
+    form.append('audio', audio, filename)
+    if (cameraId) form.append('camera_id', cameraId)
+    form.append('reply', reply ? 'true' : 'false')
+    form.append('speak', speak ? 'true' : 'false')
+    return request<TranscribeResult>('/api/convo/transcribe', { method: 'POST', body: form })
+  },
   snapshotUrl: (id: string) => `${cam(id)}/snapshot.jpg`,
   rawSnapshotUrl: (id: string) => `${cam(id)}/snapshot.jpg?raw=1&t=${Date.now()}`,
   streamUrl: (id: string) =>

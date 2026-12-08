@@ -86,3 +86,10 @@ def test_phone_port_only_serves_phone_routes(path, port, allowed):
     assert bool(reached) is allowed
     if not allowed and kind == "http":
         assert sent[0]["status"] == 404
+
+
+def test_qr_svg_uses_viewbox_without_fixed_pixel_size():
+    svg = phone_service.qr_svg("https://192.168.1.20:8443/phone?k=testtoken123456")
+    assert "viewBox=" in svg
+    assert 'width="' not in svg and 'height="' not in svg
+

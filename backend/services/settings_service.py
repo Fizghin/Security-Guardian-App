@@ -70,7 +70,7 @@ class DetectionSettings(BaseModel):
     min_person_height: int = Field(10, ge=0, le=90, description="% of frame height")
     interval_ms: int = Field(400, ge=100, le=5000)
     face_recognition: bool = True
-    face_match_threshold: float = Field(0.36, ge=0.2, le=0.8)
+    face_match_threshold: float = Field(0.46, ge=0.2, le=0.8)
     # How long a newly seen person may stay unidentified before being treated as a stranger.
     identify_seconds: float = Field(2.0, ge=0, le=10)
     insider_grace_seconds: int = Field(20, ge=0, le=300)
@@ -115,6 +115,10 @@ class AISettings(BaseModel):
     voice_rate: int = Field(165, ge=80, le=300)
     greet_insiders: bool = False
     greet_cooldown_minutes: int = Field(60, ge=1, le=1440)
+    greet_visitors: bool = True
+    convo_enabled: bool = True
+    stt_url: str = ""
+    server_mic_enabled: bool = False
 
 
 class PhoneSettings(BaseModel):

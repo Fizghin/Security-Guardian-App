@@ -44,6 +44,7 @@
     <video id="video" playsinline muted autoplay></video>
     <div class="row"><button id="start" class="primary" disabled>Start camera</button></div>
     <div class="row" id="controls" style="display:none">
+      <button id="talk">Talk</button>
       <button id="switch">Switch camera</button>
       <button id="torch" style="display:none">Flashlight</button>
       <button id="dimBtn">Dark screen</button>
@@ -78,7 +79,7 @@
   var config = { fps: 8, max_width: 960, quality: 0.7 };
   var stream = null, facing = "environment", running = false, paused = false, sending = false;
   var torchOn = false, wakeLock = null, audioCtx = null, siren = null, battery = null;
-  var sent = [], failures = 0, lastSend = 0;
+  var sent = [], failures = 0, lastSend = 0, micRec = null, micStream = null, micChunks = [], talking = false;
 
   function api(method, path, body, headers, done) {
     var xhr = new XMLHttpRequest();
@@ -292,6 +293,62 @@
     $("pause").textContent = paused ? "Resume" : "Pause";
     setState(paused ? "warn" : "ok", paused ? "Paused: Guardian sees nothing" : "Streaming to Guardian");
     heartbeat();
+  };
+  $("talk").onclick = function () {
+    unlockAudio();
+    if (talking) {
+      talking = false;
+      $("talk").textContent = "Talk";
+      if (micRec && micRec.state !== "inactive") micRec.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) { showMsg("Microphone input is not supported on this browser.", true); return; }
+      var sr = new SpeechRec();
+      sr.lang = "en-US";
+      talking = true;
+      $("talk").textContent = "Listening…";
+      sr.onresult = function (ev) {
+        var text = ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : "";
+        if (!text) return;
+        api("POST", "/api/phone/convo", JSON.stringify({ text: text }), { "Content-Type": "application/json" }, function (st, d) {
+          if (st === 200 && d && d.reply) speak(d.reply.text, 1);
+        });
+      };
+      sr.onend = function () { talking = false; $("talk").textContent = "Talk"; };
+      sr.start();
+      return;
+    }
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (ms) {
+      micStream = ms;
+      micChunks = [];
+      micRec = new MediaRecorder(ms);
+      micRec.ondataavailable = function (ev) { if (ev.data.size > 0) micChunks.push(ev.data); };
+      micRec.onstop = function () {
+        if (micStream) { micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null; }
+        var blob = new Blob(micChunks, { type: micRec.mimeType || "audio/webm" });
+        if (blob.size < 200) return;
+        var form = new FormData();
+        form.append("audio", blob, "phone.webm");
+        showMsg("Listening… sending to Guardian", false);
+        api("POST", "/api/phone/convo/audio", form, {}, function (st, d) {
+          if (st === 200 && d && d.convo && d.convo.reply) {
+            speak(d.convo.reply.text, 1);
+          } else if (st === 200 && d && !d.text) {
+            showMsg("Could not hear speech. Tap Talk and speak clearly.", false);
+          } else {
+            showMsg("Speech recognition unavailable.", true);
+          }
+        });
+      };
+      talking = true;
+      $("talk").textContent = "Send voice";
+      showMsg("Listening… tap 'Send voice' when done", false);
+      micRec.start();
+    }).catch(function (err) {
+      showMsg("Microphone error: " + (err && err.message ? err.message : err), true);
+    });
   };
   $("dimBtn").onclick = function () { $("dim").style.display = "flex"; };
   $("dim").onclick = function () { $("dim").style.display = "none"; };

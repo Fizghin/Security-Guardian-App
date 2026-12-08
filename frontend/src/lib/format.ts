@@ -127,6 +127,8 @@ const EVENT_LABELS: Record<string, string> = {
   TEST: 'Test',
   SYSTEM: 'System',
   GREETING: 'Greeting',
+  VISITOR: 'Visitor',
+  CONVO: 'Conversation',
   CAMERA_OFFLINE: 'Camera offline',
   CAMERA_ONLINE: 'Camera online',
 }

@@ -118,7 +118,7 @@ export function PairingPanel({ camera, onReset }: { camera: CameraConfig; onRese
     <div className="grid gap-5 sm:grid-cols-[auto_1fr]">
       <div className="space-y-2">
         {pairing.qr_svg && (
-          <div className="rounded-lg bg-white p-2 [&>svg]:h-48 [&>svg]:w-48" dangerouslySetInnerHTML={{ __html: pairing.qr_svg }} />
+          <div className="mx-auto w-fit rounded-lg bg-white p-2 [&>svg]:block [&>svg]:h-48 [&>svg]:w-48" dangerouslySetInnerHTML={{ __html: pairing.qr_svg }} />
         )}
         <div className={cx('flex items-center justify-center gap-2 text-sm', live?.connected ? 'text-emerald-400' : 'text-zinc-400')}>
           <Dot className={live?.connected ? 'bg-emerald-500' : live?.phone?.online ? 'bg-amber-500' : 'bg-zinc-600 animate-pulse'} />

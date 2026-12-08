@@ -21,18 +21,28 @@ from api import phone_router, router, ws_router  # noqa: E402
 from models.database import init_db  # noqa: E402
 from services.ai_service import ai_service  # noqa: E402
 from services.camera_service import camera_manager  # noqa: E402
+from services.convo_service import convo_service  # noqa: E402
 from services.event_service import event_service  # noqa: E402
 from services.face_service import face_service  # noqa: E402
 from services.phone_service import ensure_certificate  # noqa: E402
 from services.recording_service import recording_library  # noqa: E402
 from services.settings_service import Settings, settings_service  # noqa: E402
 from services.siren_service import siren_service  # noqa: E402
+from services.stt_service import stt_service  # noqa: E402
 from services.tts_service import tts_service  # noqa: E402
 
 def is_phone_path(path: str) -> bool:
     """The phone camera page and its API. Exact matches only: a prefix check would let
     "/phone/../index.html" through to the dashboard's static files."""
     return path == "/phone" or (path.startswith("/api/phone/") and ".." not in path.split("/"))
+
+
+def _on_host_transcript(text: str) -> None:
+    # Prefer the camera currently seeing an insider or active visitor.
+    units = list(camera_manager.units.values())
+    unit = next((u for u in units if u.brain.insiders_in_view or u.brain.visitor_active), None) or camera_manager.first_online()
+    cam_id = unit.id if unit else None
+    convo_service.handle_message(text, camera_id=cam_id, origin="mic", speak=True)
 
 
 def apply_settings(old: Settings | None, new: Settings) -> None:
@@ -42,6 +52,13 @@ def apply_settings(old: Settings | None, new: Settings) -> None:
     model_fields = ("provider", "base_url", "model", "api_key")
     if old is not None and any(getattr(old.ai, f) != getattr(new.ai, f) for f in model_fields):
         ai_service.warm_up()
+    if old is not None and old.ai.stt_url != new.ai.stt_url:
+        stt_service.check_async()
+    if old is not None and old.ai.server_mic_enabled != new.ai.server_mic_enabled:
+        if new.ai.server_mic_enabled:
+            stt_service.start_host_mic(_on_host_transcript)
+        else:
+            stt_service.stop_host_mic()
     if old is not None and old.recording.retention_days != new.recording.retention_days:
         recording_library.prune(new.recording.retention_days)
         event_service.prune_snapshots(new.recording.retention_days)
@@ -85,6 +102,9 @@ async def lifespan(app: FastAPI):
         face_service.prepare_async()
     settings_service.on_change(apply_settings)
     tts_service.check_async()
+    stt_service.check_async()
+    if cfg.ai.server_mic_enabled:
+        stt_service.start_host_mic(_on_host_transcript)
     ai_service.warm_up()
 
     phone_server, phone_task = None, None
@@ -103,6 +123,7 @@ async def lifespan(app: FastAPI):
     if phone_server:
         phone_server.should_exit = True
         await phone_task
+    stt_service.stop_host_mic()
     camera_manager.stop()
     siren_service.stop()
     event_service.log("SYSTEM", "Guardian stopped", "INFO")

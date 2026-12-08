@@ -107,6 +107,12 @@ LINES: dict[int, dict[str, list[Line]]] = {
 
 GREETINGS = ["Welcome back, {name}.", "Hi {name}.", "Hello {name}, good to see you.", "{time_greeting}, {name}."]
 
+VISITOR_GREETINGS = [
+    "{time_greeting}, {hosts}. I see someone new with you. Who is your visitor, and should I enroll their face?",
+    "Hello {hosts}! Welcome back. Who is with you today, and would you like me to enroll their face?",
+    "Hi {hosts}, I see an unrecognised visitor with you. Who is this, and do you want me to save their face?",
+]
+
 
 def tone_for(intimidation: int) -> str:
     return "stern" if intimidation >= 67 else "firm" if intimidation >= 34 else "calm"
@@ -129,3 +135,15 @@ def greeting(name: str, now: datetime | None = None) -> str:
     hour = (now or datetime.now()).hour
     time_greeting = "Good morning" if 5 <= hour < 12 else "Good afternoon" if 12 <= hour < 18 else "Good evening"
     return random.choice(GREETINGS).format(name=name, time_greeting=time_greeting)
+
+
+def visitor_greeting(host_names: list[str], now: datetime | None = None) -> str:
+    hour = (now or datetime.now()).hour
+    time_greeting = "Good morning" if 5 <= hour < 12 else "Good afternoon" if 12 <= hour < 18 else "Good evening"
+    if len(host_names) > 1:
+        hosts = ", ".join(host_names[:-1]) + f" and {host_names[-1]}"
+    elif host_names:
+        hosts = host_names[0]
+    else:
+        hosts = "there"
+    return random.choice(VISITOR_GREETINGS).format(hosts=hosts, time_greeting=time_greeting)
