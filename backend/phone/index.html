@@ -327,10 +327,13 @@
       micRec.ondataavailable = function (ev) { if (ev.data.size > 0) micChunks.push(ev.data); };
       micRec.onstop = function () {
         if (micStream) { micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null; }
-        var blob = new Blob(micChunks, { type: micRec.mimeType || "audio/webm" });
+        var mimeType = (micChunks[0] && micChunks[0].type) || micRec.mimeType || "audio/webm";
+        var blob = new Blob(micChunks, { type: mimeType });
         if (blob.size < 200) return;
+        var low = mimeType.toLowerCase();
+        var fname = (low.indexOf("mp4") >= 0 || low.indexOf("aac") >= 0) ? "phone.mp4" : (low.indexOf("ogg") >= 0 ? "phone.ogg" : "phone.webm");
         var form = new FormData();
-        form.append("audio", blob, "phone.webm");
+        form.append("audio", blob, fname);
         showMsg("Listening… sending to Guardian", false);
         api("POST", "/api/phone/convo/audio", form, {}, function (st, d) {
           if (st === 200 && d && d.convo && d.convo.reply) {

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 import httpx
+import numpy as np
 
 from config import BACKEND_DIR, MODELS_DIR
 from services.settings_service import settings_service
@@ -114,18 +115,64 @@ class STTService:
         if stt_url:
             text, engine = self._transcribe_remote(stt_url, data, filename)
         elif (model := self._ensure_whisper()) is not None:
-            text, engine = self._transcribe_whisper(model, data, prompt_hint)
+            text, engine = self._transcribe_whisper(model, data, filename, prompt_hint)
         else:
             text, engine = self._transcribe_local(data, filename)
         self.last_latency_ms = int((time.time() - started) * 1000)
         return {"text": text.strip(), "engine": engine, "latency_ms": self.last_latency_ms}
 
-    def _transcribe_whisper(self, model, data: bytes, prompt_hint: str = "") -> tuple[str, str]:
-        from faster_whisper.audio import decode_audio
+    def _ffmpeg_exe(self) -> str | None:
+        exe = shutil.which("ffmpeg")
+        if exe:
+            return exe
         try:
-            audio = decode_audio(io.BytesIO(data), sampling_rate=16000)
-        except Exception as exc:
-            raise STTError(f"Could not decode audio: {exc}") from exc
+            import imageio_ffmpeg
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            return None
+
+    def _decode_audio(self, data: bytes, filename: str) -> np.ndarray:
+        from faster_whisper.audio import decode_audio
+        ext = Path(filename or "audio.webm").suffix.lower()
+        if ext not in ALLOWED_EXTS:
+            ext = ".webm"
+
+        # Fast in-memory path for streamable containers; MP4/M4A often need file seeking for the moov atom.
+        if ext not in (".mp4", ".m4a"):
+            try:
+                audio = decode_audio(io.BytesIO(data), sampling_rate=16000)
+                if audio is not None and len(audio) > 0:
+                    return audio
+            except Exception:
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="guardian-stt-dec-") as tmp:
+            src = Path(tmp) / f"clip{ext}"
+            src.write_bytes(data)
+            ffmpeg = self._ffmpeg_exe()
+            if ffmpeg:
+                proc = subprocess.run(
+                    [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+                     "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+                    capture_output=True, timeout=30,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+                # Fall through to PyAV file-path decode if ffmpeg failed
+            else:
+                err = ""
+            try:
+                audio = decode_audio(str(src), sampling_rate=16000)
+                if audio is not None and len(audio) > 0:
+                    return audio
+            except Exception as exc:
+                detail = f"{err}; {exc}" if err else str(exc)
+                raise STTError(f"Could not decode audio: {detail}") from exc
+            raise STTError(f"Could not decode audio{': ' + err if err else ''}")
+
+    def _transcribe_whisper(self, model, data: bytes, filename: str = "audio.webm", prompt_hint: str = "") -> tuple[str, str]:
+        audio = self._decode_audio(data, filename)
         prompt = (
             "Guardian home security assistant. Enroll visitor face, intruder alert, camera status, "
             "insiders, armed, disarmed. " + (prompt_hint or "")

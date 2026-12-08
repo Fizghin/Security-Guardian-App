@@ -265,6 +265,30 @@ def test_stt_empty_audio_raises_error(tmp_path):
         stt.transcribe_bytes(b"")
 
 
+def test_stt_decodes_mp4_aac_container_via_ffmpeg(tmp_path):
+    import shutil
+    import subprocess
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        try:
+            import imageio_ffmpeg
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pytest.skip("ffmpeg not available")
+    wav_path = tmp_path / "in.wav"
+    mp4_path = tmp_path / "safari.mp4"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(8000, dtype=np.int16).tobytes())
+    subprocess.run([ffmpeg, "-y", "-i", str(wav_path), "-c:a", "aac", str(mp4_path)], check=True, capture_output=True)
+    stt = STTService(SettingsService(tmp_path / "settings.json"))
+    audio = stt._decode_audio(mp4_path.read_bytes(), "speech.mp4")
+    assert len(audio) > 0 and audio.dtype == np.float32
+
+
+
 def test_api_convo_and_transcribe_endpoints(monkeypatch):
     with TestClient(app) as client:
         # Chat message via dashboard API

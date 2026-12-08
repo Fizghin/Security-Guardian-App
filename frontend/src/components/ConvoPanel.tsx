@@ -303,11 +303,8 @@ export default function ConvoPanel({ camera, status }: { camera: CameraStatus; s
       })
       streamRef.current = stream
       chunksRef.current = []
-      const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/webm')
-          ? 'audio/webm'
-          : ''
+      const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
+      const mime = candidates.find((m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m)) ?? ''
       const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
 
       // Voice Activity Detection: auto-stop ~1.3s after user stops speaking
@@ -351,11 +348,19 @@ export default function ConvoPanel({ camera, status }: { camera: CameraStatus; s
       rec.onstop = async () => {
         cleanupMic()
         recorderRef.current = null
-        const blob = new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' })
+        const mimeType = chunksRef.current[0]?.type || rec.mimeType || mime || 'audio/webm'
+        const blob = new Blob(chunksRef.current, { type: mimeType })
         if (blob.size < 400) return
         setTranscribing(true)
         try {
-          const ext = (rec.mimeType || '').includes('mp4') ? 'speech.mp4' : (rec.mimeType || '').includes('ogg') ? 'speech.ogg' : 'speech.webm'
+          const low = mimeType.toLowerCase()
+          const ext = low.includes('mp4') || low.includes('aac') || low.includes('m4a')
+            ? 'speech.mp4'
+            : low.includes('ogg')
+              ? 'speech.ogg'
+              : low.includes('wav')
+                ? 'speech.wav'
+                : 'speech.webm'
           const res = await api.transcribeAudio(blob, camera.id, true, speakAloud, ext)
           if (!res.text) {
             notify('Could not hear clear speech. Try speaking closer to the mic.', 'info')
@@ -371,7 +376,8 @@ export default function ConvoPanel({ camera, status }: { camera: CameraStatus; s
       }
       recorderRef.current = rec
       setListening(true)
-      rec.start(250)
+      // Start without a timeslice so Safari (audio/mp4) writes a complete container header/moov atom.
+      rec.start()
     } catch (err) {
       cleanupMic()
       notify(`Could not access microphone: ${errorMessage(err)}`, 'error')
